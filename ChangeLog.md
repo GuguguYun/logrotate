@@ -23,6 +23,10 @@ All notable changes to this project will be documented in this file.
    are matched literally when searching for its rotated logs, so rotations
    of other logs are no longer removed or compressed, and an out-of-bounds read
    while sorting `dateext` rotations is fixed (#722)
+ - the rotated logs of `dateext` and `rotate -1` logs are looked up in a listing
+   of their directory read once per log set, instead of reading the whole
+   directory again for each log, which took time quadratic in the number of
+   logs sharing a directory
 
 [UNRELEASED]: https://github.com/logrotate/logrotate/compare/3.22.0...main
  - Add support for %G, %y, %g, %U, %W, %u, %w, and %j to dateformat. [ryancdotorg]
