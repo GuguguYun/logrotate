@@ -293,6 +293,7 @@ static int loadDirListing(const char *dirName)
 {
     DIR *dir;
     const struct dirent *ent;
+    int readErrno = 0;
 
     if (dirListing.dirName != NULL && !strcmp(dirListing.dirName, dirName))
         return 0;
@@ -306,8 +307,10 @@ static int loadDirListing(const char *dirName)
     for (;;) {
         errno = 0;
         ent = readdir(dir);
-        if (ent == NULL)
+        if (ent == NULL) {
+            readErrno = errno;
             break;
+        }
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
             continue;
         if (appendPath(&dirListing.names, strdup(ent->d_name))) {
@@ -317,7 +320,7 @@ static int loadDirListing(const char *dirName)
     }
     closedir(dir);
 
-    if (ent != NULL || errno != 0) {
+    if (ent != NULL || readErrno != 0) {
         freePathList(&dirListing.names);
         return -1;
     }
