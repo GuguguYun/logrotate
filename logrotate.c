@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -302,6 +303,7 @@ static int loadDirListing(const char *dirName)
 {
     DIR *dir;
     const struct dirent *ent;
+    int readErrno = 0;
 
     if (dirListing.dirName != NULL && !strcmp(dirListing.dirName, dirName))
         return 0;
@@ -315,10 +317,10 @@ static int loadDirListing(const char *dirName)
     for (;;) {
         errno = 0;
         ent = readdir(dir);
-        if (ent == NULL)
+        if (ent == NULL) {
+            readErrno = errno;
             break;
-        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
-            continue;
+        }
         if (appendPath(&dirListing.names, strdup(ent->d_name))) {
             message_OOM();
             break;
@@ -326,7 +328,7 @@ static int loadDirListing(const char *dirName)
     }
     closedir(dir);
 
-    if (ent != NULL || errno != 0) {
+    if (ent != NULL || readErrno != 0) {
         freePathList(&dirListing.names);
         return -1;
     }
@@ -927,6 +929,7 @@ static int runScript(const struct logInfo *log, const char *logfn,
 
     /* the script might change the directory */
     dropDirListing();
+    forgetChangedFiles();
 
     pid = fork();
 
@@ -2125,7 +2128,7 @@ static int compareRotDirs(const void *a, const void *b)
         return ra->dev < rb->dev ? -1 : 1;
     if (ra->ino != rb->ino)
         return ra->ino < rb->ino ? -1 : 1;
-    return strcmp(ra->baseName, rb->baseName);
+    return strcasecmp(ra->baseName, rb->baseName);
 }
 
 /* Add the directory dirName holding files of a log with baseName to dirs,
@@ -2152,16 +2155,18 @@ static int addRotDir(struct rotDir *dirs, unsigned *n, unsigned first,
     return 0;
 }
 
-static int hasSlash(const char *str)
+/* Does the configured string contain a slash or a glob(3) metacharacter? */
+static int hasSpecialChar(const char *str)
 {
-    return str != NULL && strchr(str, '/') != NULL;
+    return str != NULL && strpbrk(str, "/*?[\\") != NULL;
 }
 
 /* Decide whether the logs of the log set may share a listing of their
- * rotation directory: if they look up their rotated logs, all of these are
- * in that directory, and no two of the logs have base names of which one
- * starts with the other in the same directory, holding their rotated logs
- * or the logs themselves. */
+ * rotation directory: if they look up their rotated logs with patterns
+ * which match only in that directory and only names of a fixed length, and
+ * no two of the logs have base names of which one starts with the other,
+ * ignoring case, in the same directory, holding their rotated logs or the
+ * logs themselves. */
 static void prepareDirListing(const struct logInfo *log)
 {
     struct rotDir *dirs;
@@ -2172,8 +2177,8 @@ static void prepareDirListing(const struct logInfo *log)
 
     if (log->numFiles == 0
             || (!(log->flags & LOG_FLAG_DATEEXT) && log->rotateCount != -1)
-            || hasSlash(log->dateformat) || hasSlash(log->extension)
-            || hasSlash(log->addextension) || hasSlash(log->compress_ext))
+            || hasSpecialChar(log->dateformat) || hasSpecialChar(log->extension)
+            || hasSpecialChar(log->addextension) || hasSpecialChar(log->compress_ext))
         return;
 
     if (log->numFiles > UINT_MAX / 2)
@@ -2210,11 +2215,12 @@ static void prepareDirListing(const struct logInfo *log)
     if (usable && n > 1) {
         qsort(dirs, n, sizeof(*dirs), compareRotDirs);
         /* if a base name starts with another one, so does the base name
-         * following that one */
+         * following that one (ignoring case, for case-insensitive file
+         * systems) */
         for (i = 1; i < n && usable; i++) {
             if (dirs[i - 1].dev == dirs[i].dev && dirs[i - 1].ino == dirs[i].ino
-                    && !strncmp(dirs[i].baseName, dirs[i - 1].baseName,
-                                strlen(dirs[i - 1].baseName)))
+                    && !strncasecmp(dirs[i].baseName, dirs[i - 1].baseName,
+                                    strlen(dirs[i - 1].baseName)))
                 usable = 0;
         }
     }
