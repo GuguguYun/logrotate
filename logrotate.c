@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <glob.h>
+#include <fnmatch.h>
 #include <locale.h>
 #include <sys/types.h>
 #include <utime.h>
@@ -166,6 +167,302 @@ static char *buildGlobPattern(const struct logNames *rotNames, const char *suffi
     return pattern;
 }
 
+/* The rotated logs of a log are found by matching the names in their
+ * directory, and glob(3) reads the whole directory for every log, which
+ * takes time quadratic in the number of logs sharing a directory.  Instead
+ * the directory is read once into this listing, sorted with strcmp(3), and
+ * shared by the logs of a log set, unless two of them have base names of
+ * which one starts with the other in a common directory, see
+ * prepareDirListing().  Every file logrotate creates or removes for a log
+ * starts with the base name of that log, so these changes do not affect the
+ * lookups for the other logs.  The only files created for a log before its
+ * own lookups, the previous rotations compressed due to delaycompress, are
+ * remembered in created.  The listing is dropped after each log set and
+ * before running a script, which might change the directory. */
+static struct {
+    int usable;         /* the listing may be used for the current log set */
+    char *dirName;
+    char **names;
+    size_t count;
+    char **created;     /* paths created for the current log */
+    size_t numCreated;
+    size_t createdAlloc;
+} dirListing;
+
+static void freePaths(char **paths, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+        free(paths[i]);
+    free(paths);
+}
+
+static void dropDirListing(void)
+{
+    freePaths(dirListing.names, dirListing.count);
+    free(dirListing.dirName);
+    dirListing.names = NULL;
+    dirListing.count = 0;
+    dirListing.dirName = NULL;
+}
+
+static void clearCreatedFiles(void)
+{
+    freePaths(dirListing.created, dirListing.numCreated);
+    dirListing.created = NULL;
+    dirListing.numCreated = 0;
+    dirListing.createdAlloc = 0;
+}
+
+/* Append str, a newly allocated string or NULL, to the array *paths of
+ * *count strings with room for *alloc.  Returns 0 on success, and -1 on
+ * failure, after freeing str. */
+static int appendPath(char ***paths, size_t *count, size_t *alloc, char *str)
+{
+    if (str == NULL)
+        return -1;
+
+    if (*count == *alloc) {
+        char **tmp;
+        size_t newAlloc = *alloc ? *alloc * 2 : 16;
+
+        if (newAlloc > SIZE_MAX / sizeof(char *)) {
+            free(str);
+            return -1;
+        }
+        tmp = realloc(*paths, newAlloc * sizeof(char *));
+        if (tmp == NULL) {
+            free(str);
+            return -1;
+        }
+        *paths = tmp;
+        *alloc = newAlloc;
+    }
+
+    (*paths)[(*count)++] = str;
+    return 0;
+}
+
+/* Remember the file name followed by ext, just created for the current log
+ * and missing from the listing.  Returns 0 on success, and 1 on failure. */
+static int noteCreatedFile(const char *name, const char *ext)
+{
+    char *path;
+
+    if (!dirListing.usable || debug)
+        return 0;
+
+    if (asprintf(&path, "%s%s", name, ext) < 0)
+        path = NULL;
+    if (appendPath(&dirListing.created, &dirListing.numCreated,
+                   &dirListing.createdAlloc, path)) {
+        message_OOM();
+        return 1;
+    }
+
+    return 0;
+}
+
+static int compareNames(const void *a, const void *b)
+{
+    return strcmp(*(char * const *)a, *(char * const *)b);
+}
+
+/* the order of glob(3) */
+static int compareCollated(const void *a, const void *b)
+{
+    return strcoll(*(char * const *)a, *(char * const *)b);
+}
+
+/* Make dirListing the listing of dirName.  Returns 0 on success, and -1 on
+ * failure. */
+static int loadDirListing(const char *dirName)
+{
+    DIR *dir;
+    const struct dirent *ent;
+    char **names = NULL;
+    size_t count = 0, alloc = 0;
+
+    if (dirListing.dirName != NULL && !strcmp(dirListing.dirName, dirName))
+        return 0;
+
+    dropDirListing();
+
+    dir = opendir(dirName);
+    if (dir == NULL) {
+        if (errno != ENOTDIR) {
+            message(MESS_ERROR, "error accessing %s: %s\n", dirName,
+                    strerror(errno));
+            return -1;
+        }
+        /* like glob(3), nothing is found in a non-directory */
+    } else {
+        for (;;) {
+            errno = 0;
+            ent = readdir(dir);
+            if (ent == NULL)
+                break;
+            if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+                continue;
+            if (appendPath(&names, &count, &alloc, strdup(ent->d_name))) {
+                message_OOM();
+                freePaths(names, count);
+                closedir(dir);
+                return -1;
+            }
+        }
+        if (errno != 0) {
+            message(MESS_ERROR, "error reading directory %s: %s\n", dirName,
+                    strerror(errno));
+            freePaths(names, count);
+            closedir(dir);
+            return -1;
+        }
+        closedir(dir);
+    }
+
+    dirListing.dirName = strdup(dirName);
+    if (dirListing.dirName == NULL) {
+        message_OOM();
+        freePaths(names, count);
+        return -1;
+    }
+
+    if (count > 1)
+        qsort(names, count, sizeof(*names), compareNames);
+    dirListing.names = names;
+    dirListing.count = count;
+
+    return 0;
+}
+
+/* Find the rotated logs like glob(3) on the escaped directory and base name
+ * followed by suffix.  Returns 0 on success, and -1 on failure. */
+static int globRotatedFiles(const struct logNames *rotNames, const char *suffix,
+                            char ***paths, size_t *count)
+{
+    char *pattern;
+    glob_t globResult;
+    size_t i, alloc = 0;
+    int rc;
+
+    pattern = buildGlobPattern(rotNames, suffix, "", "");
+    if (pattern == NULL) {
+        message_OOM();
+        return -1;
+    }
+
+    rc = glob(pattern, 0, globerr, &globResult);
+    free(pattern);
+    if (rc == GLOB_NOMATCH)
+        return 0;
+    if (rc != 0)
+        return -1;
+
+    for (i = 0; i < globResult.gl_pathc; i++) {
+        if (appendPath(paths, count, &alloc, strdup(globResult.gl_pathv[i]))) {
+            message_OOM();
+            globfree(&globResult);
+            freePaths(*paths, *count);
+            *paths = NULL;
+            *count = 0;
+            return -1;
+        }
+    }
+
+    globfree(&globResult);
+    return 0;
+}
+
+/* Does the name continue after the base name with a string matching the
+ * glob(3) pattern suffix?  A leading period of the name must be matched
+ * explicitly, as with glob(3). */
+static int matchesRotated(const char *name, const char *baseName, size_t baseLen,
+                          const char *suffix)
+{
+    return !strncmp(name, baseName, baseLen)
+        && !fnmatch(suffix, name + baseLen, baseLen ? 0 : FNM_PERIOD);
+}
+
+/* Find the files in rotNames->dirName named rotNames->baseName followed by
+ * a string matching the glob(3) pattern suffix, sorted like glob(3) sorts
+ * them.  On success returns 0 and stores a newly allocated array of newly
+ * allocated paths in *paths, NULL if nothing matched.  Returns -1 on
+ * failure. */
+static int findRotatedFiles(const struct logNames *rotNames, const char *suffix,
+                            char ***paths, size_t *count)
+{
+    const char *baseName = rotNames->baseName;
+    const size_t baseLen = strlen(baseName);
+    const size_t dirLen = strlen(rotNames->dirName);
+    size_t lo = 0, hi, i, j, alloc = 0;
+    struct stat sb;
+
+    *paths = NULL;
+    *count = 0;
+
+    /* a pattern matching across directories needs glob(3) */
+    if (!dirListing.usable || strchr(suffix, '/'))
+        return globRotatedFiles(rotNames, suffix, paths, count);
+
+    if (loadDirListing(rotNames->dirName))
+        return -1;
+
+    /* the names starting with the base name follow the first name which
+     * does not sort before it */
+    hi = dirListing.count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+
+        if (strcmp(dirListing.names[mid], baseName) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    for (i = lo; i < dirListing.count
+            && !strncmp(dirListing.names[i], baseName, baseLen); i++) {
+        char *path;
+
+        if (!matchesRotated(dirListing.names[i], baseName, baseLen, suffix))
+            continue;
+
+        if (asprintf(&path, "%s/%s", rotNames->dirName, dirListing.names[i]) < 0)
+            path = NULL;
+        if (appendPath(paths, count, &alloc, path))
+            goto oom;
+    }
+
+    for (i = 0; i < dirListing.numCreated; i++) {
+        const char *path = dirListing.created[i];
+
+        if (strncmp(path, rotNames->dirName, dirLen) || path[dirLen] != '/'
+                || !matchesRotated(path + dirLen + 1, baseName, baseLen, suffix))
+            continue;
+
+        for (j = 0; j < *count && strcmp((*paths)[j], path); j++)
+            ;
+        if (j < *count || lstat(path, &sb))
+            /* already found, or removed meanwhile */
+            continue;
+        if (appendPath(paths, count, &alloc, strdup(path)))
+            goto oom;
+    }
+
+    if (*count > 1)
+        qsort(*paths, *count, sizeof(char *), compareCollated);
+
+    return 0;
+
+oom:
+    message_OOM();
+    freePaths(*paths, *count);
+    *paths = NULL;
+    *count = 0;
+    return -1;
+}
+
 /* We could switch to qsort_r to get rid of this global variable,
  * but qsort_r is not portable enough (Linux vs. *BSD vs ...)... */
 static struct compData _compData;
@@ -193,14 +490,14 @@ static int compGlobResult(const void *result1, const void *result2)  {
     return 0;
 }
 
-static void sortGlobResult(glob_t *result, size_t prefix_len, const char *dformat) {
+static void sortGlobResult(char **paths, size_t count, size_t prefix_len, const char *dformat) {
     if (!dformat || *dformat == '\0') {
         return;
     }
 
     _compData.prefix_len = prefix_len;
     _compData.dformat = dformat;
-    qsort(result->gl_pathv, result->gl_pathc, sizeof(char *), compGlobResult);
+    qsort(paths, count, sizeof(char *), compGlobResult);
 }
 
 int switch_user(uid_t user, gid_t group) {
@@ -626,6 +923,9 @@ static int runScript(const struct logInfo *log, const char *logfn,
                 logfn, logrotfn ? logrotfn : "", script);
         return 0;
     }
+
+    /* the script might change the directory */
+    dropDirListing();
 
     pid = fork();
 
@@ -1723,6 +2023,197 @@ static int findNeedRotating(const struct logInfo *log, unsigned logNum, int forc
 /* Parse the index of a rotated log file.  Only accept the canonical
  * decimal form, as generated via "%d" for the rename loop, i.e. no sign,
  * no leading whitespace and no leading zeros.  Returns -1 on failure. */
+/* Set the directory and the base name of the rotated logs of the log file
+ * log->files[logNum] in rotNames, and the extension following the rotation
+ * suffix in *fileext.  Returns 0 on success and 1 on failure. */
+static int setRotNames(const struct logInfo *log, unsigned logNum,
+                       struct logNames *rotNames, const char **fileext)
+{
+    {
+        const char *ld;
+        char *logpath = strdup(log->files[logNum]);
+        if (logpath == NULL) {
+            message_OOM();
+            return 1;
+        }
+        ld = dirname(logpath);
+        if (log->oldDir) {
+            if (log->oldDir[0] != '/') {
+                if (asprintf(&rotNames->dirName, "%s/%s", ld, log->oldDir) < 0) {
+                    rotNames->dirName = NULL;
+                }
+            } else
+                rotNames->dirName = strdup(log->oldDir);
+        } else
+            rotNames->dirName = strdup(ld);
+        free(logpath);
+
+        if (rotNames->dirName == NULL) {
+            message_OOM();
+            return 1;
+        }
+    }
+
+    {
+        char *filename = strdup(log->files[logNum]);
+        if (filename == NULL) {
+            message_OOM();
+            return 1;
+        }
+
+        rotNames->baseName = strdup(basename(filename));
+        if (rotNames->baseName == NULL) {
+            message_OOM();
+            free(filename);
+            return 1;
+        }
+
+        free(filename);
+    }
+
+    if (log->addextension) {
+        const size_t baseLen = strlen(rotNames->baseName);
+        const size_t extLen = strlen(log->addextension);
+        if (baseLen >= extLen &&
+                strncmp(&(rotNames->baseName[baseLen - extLen]),
+                    log->addextension, extLen) == 0) {
+
+            char *tempstr = strndup(rotNames->baseName, baseLen - extLen);
+            if (tempstr == NULL) {
+                message_OOM();
+                return 1;
+            }
+
+            free(rotNames->baseName);
+            rotNames->baseName = tempstr;
+        }
+        *fileext = log->addextension;
+    }
+
+    if (log->extension) {
+        const size_t baseLen = strlen(rotNames->baseName);
+        const size_t extLen = strlen(log->extension);
+
+        if (baseLen >= extLen &&
+                strncmp(&(rotNames->baseName[baseLen - extLen]),
+                    log->extension, extLen) == 0) {
+            char *tempstr;
+
+            *fileext = log->extension;
+            tempstr = strndup(rotNames->baseName, baseLen - extLen);
+            if (tempstr == NULL) {
+                message_OOM();
+                return 1;
+            }
+            free(rotNames->baseName);
+            rotNames->baseName = tempstr;
+        }
+    }
+
+    return 0;
+}
+
+struct rotDir {
+    dev_t dev;
+    ino_t ino;
+    char *baseName;
+};
+
+static int compareRotDirs(const void *a, const void *b)
+{
+    const struct rotDir *ra = a, *rb = b;
+
+    if (ra->dev != rb->dev)
+        return ra->dev < rb->dev ? -1 : 1;
+    if (ra->ino != rb->ino)
+        return ra->ino < rb->ino ? -1 : 1;
+    return strcmp(ra->baseName, rb->baseName);
+}
+
+/* Add the directory dirName with baseName to dirs.  Returns 0 on success,
+ * and 1 on failure. */
+static int addRotDir(struct rotDir *dirs, unsigned *n, const char *dirName,
+                     const char *baseName)
+{
+    struct stat sb;
+
+    if (stat(dirName, &sb))
+        return 1;
+
+    /* the rotated logs are in the directory of the log */
+    if (*n > 0 && dirs[*n - 1].dev == sb.st_dev && dirs[*n - 1].ino == sb.st_ino
+            && !strcmp(dirs[*n - 1].baseName, baseName))
+        return 0;
+
+    dirs[*n].baseName = strdup(baseName);
+    if (dirs[*n].baseName == NULL)
+        return 1;
+    dirs[*n].dev = sb.st_dev;
+    dirs[*n].ino = sb.st_ino;
+    (*n)++;
+
+    return 0;
+}
+
+/* Decide whether the logs of the log set may share a listing of their
+ * rotation directory: if they look up their rotated logs, and no two of
+ * them have base names of which one starts with the other in the same
+ * directory, holding their rotated logs or the logs themselves. */
+static void prepareDirListing(const struct logInfo *log)
+{
+    struct rotDir *dirs;
+    unsigned i, n = 0;
+    int usable = 1;
+
+    dirListing.usable = 0;
+
+    if (log->numFiles == 0
+            || (!(log->flags & LOG_FLAG_DATEEXT) && log->rotateCount != -1))
+        return;
+
+    if (log->numFiles > UINT_MAX / 2)
+        return;
+    dirs = calloc((size_t)log->numFiles * 2, sizeof(*dirs));
+    if (dirs == NULL)
+        /* use glob(3) */
+        return;
+
+    for (i = 0; i < log->numFiles && usable; i++) {
+        struct logNames rotNames;
+        const char *fileext = "";
+        char *logpath;
+
+        memset(&rotNames, 0, sizeof(rotNames));
+        logpath = strdup(log->files[i]);
+        if (logpath == NULL
+                || setRotNames(log, i, &rotNames, &fileext)
+                || addRotDir(dirs, &n, dirname(logpath), rotNames.baseName)
+                || addRotDir(dirs, &n, rotNames.dirName, rotNames.baseName))
+            usable = 0;
+        free(logpath);
+        free(rotNames.dirName);
+        free(rotNames.baseName);
+    }
+
+    if (usable && n > 1) {
+        qsort(dirs, n, sizeof(*dirs), compareRotDirs);
+        /* if a base name starts with another one, so does the base name
+         * following that one */
+        for (i = 1; i < n && usable; i++) {
+            if (dirs[i - 1].dev == dirs[i].dev && dirs[i - 1].ino == dirs[i].ino
+                    && !strncmp(dirs[i].baseName, dirs[i - 1].baseName,
+                                strlen(dirs[i - 1].baseName)))
+                usable = 0;
+        }
+    }
+
+    for (i = 0; i < n; i++)
+        free(dirs[i].baseName);
+    free(dirs);
+
+    dirListing.usable = usable;
+}
+
 static int parseRotatedIndex(const char *str)
 {
     char *endptr;
@@ -1758,9 +2249,10 @@ static int findRotatedIndices(const struct logInfo *log,
                               const char *fileext, const char *compext,
                               int **indices, size_t *count)
 {
-    char *pattern;
-    int glob_rc;
-    glob_t globResult;
+    char *suffix;
+    char **paths;
+    size_t numPaths;
+    int rc;
     size_t i;
     size_t prefixLen, suffixLen;
     int *found;
@@ -1769,32 +2261,24 @@ static int findRotatedIndices(const struct logInfo *log,
     *indices = NULL;
     *count = 0;
 
-    pattern = buildGlobPattern(rotNames, ".*", fileext, compext);
-    if (pattern == NULL) {
+    if (asprintf(&suffix, ".*%s%s", fileext, compext) < 0) {
         message_OOM();
         return -1;
     }
 
-    glob_rc = glob(pattern, 0, globerr, &globResult);
-    free(pattern);
-    switch (glob_rc) {
-        case 0:
-            /* glob() succeeded */
-            break;
+    rc = findRotatedFiles(rotNames, suffix, &paths, &numPaths);
+    free(suffix);
+    if (rc)
+        return -1;
 
-        case GLOB_NOMATCH:
-            /* found nothing -> assume first rotation */
-            return 0;
+    if (numPaths == 0)
+        /* found nothing -> assume first rotation */
+        return 0;
 
-        default:
-            /* glob() failed */
-            return -1;
-    }
-
-    found = calloc(globResult.gl_pathc, sizeof(*found));
+    found = calloc(numPaths, sizeof(*found));
     if (found == NULL) {
         message_OOM();
-        globfree(&globResult);
+        freePaths(paths, numPaths);
         return -1;
     }
 
@@ -1802,8 +2286,8 @@ static int findRotatedIndices(const struct logInfo *log,
         + strlen(rotNames->baseName) + /* '.' */ 1;
     suffixLen = strlen(fileext) + strlen(compext);
 
-    for (i = 0; i < globResult.gl_pathc; ++i) {
-        char *fileName = globResult.gl_pathv[i];
+    for (i = 0; i < numPaths; ++i) {
+        char *fileName = paths[i];
         const size_t fileNameLen = strlen(fileName);
         int num;
         if (fileNameLen <= prefixLen + suffixLen)
@@ -1824,7 +2308,7 @@ static int findRotatedIndices(const struct logInfo *log,
             message(MESS_ERROR, "index of rotated log %s/%s.%d%s%s is too large\n",
                     rotNames->dirName, rotNames->baseName, num, fileext, compext);
             free(found);
-            globfree(&globResult);
+            freePaths(paths, numPaths);
             return -1;
         }
 
@@ -1832,7 +2316,7 @@ static int findRotatedIndices(const struct logInfo *log,
         found[numFound++] = num;
     }
 
-    globfree(&globResult);
+    freePaths(paths, numPaths);
 
     if (numFound == 0) {
         /* no rotated file found -> assume first rotation */
@@ -1927,8 +2411,6 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
     const char *compext = "";
     const char *fileext = "";
     int hasErrors = 0;
-    char *glob_pattern;
-    glob_t globResult;
     int rc;
     int rotateCount = log->rotateCount ? log->rotateCount : 1;
 #define DATEEXT_LEN 64
@@ -1941,6 +2423,8 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
 
     if (!state->doRotate)
         return 0;
+
+    clearCreatedFiles();
 
     /* Logs with rotateCounts of 0 are rotated once, then removed. This
        lets scripts run properly, and everything gets mailed properly. */
@@ -1961,86 +2445,8 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
     localtime_r(&nowSecs, &now);
     state->lastRotated = now;
 
-    {
-        const char *ld;
-        char *logpath = strdup(log->files[logNum]);
-        if (logpath == NULL) {
-            message_OOM();
-            return 1;
-        }
-        ld = dirname(logpath);
-        if (log->oldDir) {
-            if (log->oldDir[0] != '/') {
-                if (asprintf(&rotNames->dirName, "%s/%s", ld, log->oldDir) < 0) {
-                    rotNames->dirName = NULL;
-                }
-            } else
-                rotNames->dirName = strdup(log->oldDir);
-        } else
-            rotNames->dirName = strdup(ld);
-        free(logpath);
-
-        if (rotNames->dirName == NULL) {
-            message_OOM();
-            return 1;
-        }
-    }
-
-    {
-        char *filename = strdup(log->files[logNum]);
-        if (filename == NULL) {
-            message_OOM();
-            return 1;
-        }
-
-        rotNames->baseName = strdup(basename(filename));
-        if (rotNames->baseName == NULL) {
-            message_OOM();
-            free(filename);
-            return 1;
-        }
-
-        free(filename);
-    }
-
-    if (log->addextension) {
-        const size_t baseLen = strlen(rotNames->baseName);
-        const size_t extLen = strlen(log->addextension);
-        if (baseLen >= extLen &&
-                strncmp(&(rotNames->baseName[baseLen - extLen]),
-                    log->addextension, extLen) == 0) {
-
-            char *tempstr = strndup(rotNames->baseName, baseLen - extLen);
-            if (tempstr == NULL) {
-                message_OOM();
-                return 1;
-            }
-
-            free(rotNames->baseName);
-            rotNames->baseName = tempstr;
-        }
-        fileext = log->addextension;
-    }
-
-    if (log->extension) {
-        const size_t baseLen = strlen(rotNames->baseName);
-        const size_t extLen = strlen(log->extension);
-
-        if (baseLen >= extLen &&
-                strncmp(&(rotNames->baseName[baseLen - extLen]),
-                    log->extension, extLen) == 0) {
-            char *tempstr;
-
-            fileext = log->extension;
-            tempstr = strndup(rotNames->baseName, baseLen - extLen);
-            if (tempstr == NULL) {
-                message_OOM();
-                return 1;
-            }
-            free(rotNames->baseName);
-            rotNames->baseName = tempstr;
-        }
-    }
+    if (setRotNames(log, logNum, rotNames, &fileext))
+        return 1;
 
     /* Adjust "now" if we want yesterday's date */
     if (log->flags & LOG_FLAG_DATEYESTERDAY) {
@@ -2202,19 +2608,23 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
     if ((log->flags & LOG_FLAG_COMPRESS) &&
             (log->flags & LOG_FLAG_DELAYCOMPRESS)) {
         if (log->flags & LOG_FLAG_DATEEXT) {
-            /* glob for uncompressed files with our pattern */
-            glob_pattern = buildGlobPattern(rotNames, dext_pattern, fileext, "");
-            if (glob_pattern == NULL) {
+            /* find uncompressed files with our pattern */
+            char *suffix;
+            char **paths;
+            size_t numPaths;
+
+            if (asprintf(&suffix, "%s%s", dext_pattern, fileext) < 0) {
                 message_OOM();
                 return 1;
             }
-            rc = glob(glob_pattern, 0, globerr, &globResult);
-            if (!rc && globResult.gl_pathc > 0) {
+            rc = findRotatedFiles(rotNames, suffix, &paths, &numPaths);
+            free(suffix);
+            if (!rc && numPaths > 0) {
                 size_t glob_count;
-                sortGlobResult(&globResult, strlen(rotNames->dirName) + 1 + strlen(rotNames->baseName), dformat);
-                for (glob_count = 0; glob_count < globResult.gl_pathc && !hasErrors; glob_count++) {
+                sortGlobResult(paths, numPaths, strlen(rotNames->dirName) + 1 + strlen(rotNames->baseName), dformat);
+                for (glob_count = 0; glob_count < numPaths && !hasErrors; glob_count++) {
                     struct stat sbprev;
-                    const char *oldName = globResult.gl_pathv[glob_count];
+                    const char *oldName = paths[glob_count];
 
                     if (stat(oldName, &sbprev)) {
                         if (errno == ENOENT)
@@ -2223,14 +2633,15 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
                             message(MESS_ERROR, "cannot stat %s: %s\n", oldName, strerror(errno));
                     } else {
                         hasErrors = compressLogFile(oldName, log, &sbprev);
+                        if (!hasErrors)
+                            hasErrors = noteCreatedFile(oldName, compext);
                     }
                 }
             } else {
                 message(MESS_DEBUG,
                         "glob finding logs to compress failed\n");
             }
-            globfree(&globResult);
-            free(glob_pattern);
+            freePaths(paths, numPaths);
         } else {
             struct stat sbprev;
             char *oldName;
@@ -2246,21 +2657,27 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
                     message(MESS_ERROR, "cannot stat %s: %s\n", oldName, strerror(errno));
             } else {
                 hasErrors = compressLogFile(oldName, log, &sbprev);
+                if (!hasErrors)
+                    hasErrors = noteCreatedFile(oldName, compext);
             }
             free(oldName);
         }
     }
 
     if (log->flags & LOG_FLAG_DATEEXT) {
-        /* glob for compressed files with our pattern
+        /* find compressed files with our pattern
          * and compress ext */
-        glob_pattern = buildGlobPattern(rotNames, dext_pattern, fileext, compext);
-        if (glob_pattern == NULL) {
+        char *suffix;
+        char **paths;
+        size_t numPaths;
+
+        if (asprintf(&suffix, "%s%s%s", dext_pattern, fileext, compext) < 0) {
             message_OOM();
             return 1;
         }
-        rc = glob(glob_pattern, 0, globerr, &globResult);
-        if (!rc) {
+        rc = findRotatedFiles(rotNames, suffix, &paths, &numPaths);
+        free(suffix);
+        if (!rc && numPaths > 0) {
             /* search for files to drop, if we find one remember it,
              * if we find another one mail and remove the first and
              * remember the second and so on */
@@ -2269,17 +2686,16 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
             /* Remove the first (n - rotateCount) matches no real rotation
              * needed, since the files have the date in their name. Note that
              * (size_t)-1 == SIZE_T_MAX in rotateCount */
-            sortGlobResult(&globResult, strlen(rotNames->dirName) + 1 + strlen(rotNames->baseName), dformat);
-            for (glob_count = 0; glob_count < globResult.gl_pathc; glob_count++) {
-                if (!stat((globResult.gl_pathv)[glob_count], &fst_buf)) {
-                    if (((globResult.gl_pathc >= (size_t)rotateCount) && (glob_count <= (globResult.gl_pathc - (size_t)rotateCount)))
+            sortGlobResult(paths, numPaths, strlen(rotNames->dirName) + 1 + strlen(rotNames->baseName), dformat);
+            for (glob_count = 0; glob_count < numPaths; glob_count++) {
+                if (!stat(paths[glob_count], &fst_buf)) {
+                    if (((numPaths >= (size_t)rotateCount) && (glob_count <= (numPaths - (size_t)rotateCount)))
                             || ((log->rotateAge > 0)
                                 &&
                                 (((intmax_t)difftime(nowSecs, fst_buf.st_mtime) / DAY_SECONDS)
                                  > log->rotateAge))) {
                         if (mail_out != (size_t)-1) {
-                            char *mailFilename =
-                                (globResult.gl_pathv)[mail_out];
+                            char *mailFilename = paths[mail_out];
                             if (!hasErrors && log->logAddress)
                                 hasErrors = mailLogWrapper(mailFilename, mailCommand,
                                                            logNum, log);
@@ -2294,12 +2710,11 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
             }
             if (mail_out != (size_t)-1) {
                 /* oldName is oldest Backup found (for unlink later) */
-                const char *oldName = globResult.gl_pathv[mail_out];
+                const char *oldName = paths[mail_out];
                 rotNames->disposeName = strdup(oldName);
                 if (rotNames->disposeName == NULL) {
                     message_OOM();
-                    globfree(&globResult);
-                    free(glob_pattern);
+                    freePaths(paths, numPaths);
                     return 1;
                 }
             } else {
@@ -2311,18 +2726,15 @@ static int prerotateSingleLog(const struct logInfo *log, unsigned logNum,
             free(rotNames->disposeName);
             rotNames->disposeName = NULL;
         }
+        freePaths(paths, numPaths);
         /* firstRotated is most recently created/compressed rotated log */
         if (asprintf(&rotNames->firstRotated, "%s/%s%s%s%s",
                 rotNames->dirName, rotNames->baseName, dext_str, fileext,
                 (log->flags & LOG_FLAG_DELAYCOMPRESS) ? "" : compext) < 0) {
             message_OOM();
             rotNames->firstRotated = NULL;
-            globfree(&globResult);
-            free(glob_pattern);
             return 1;
         }
-        globfree(&globResult);
-        free(glob_pattern);
     } else {
         if (log->rotateCount != -1) {
             if (rotateCount > INT_MAX - log->logStart) {
@@ -3607,8 +4019,12 @@ int main(int argc, const char **argv)
     if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
         message(MESS_WARN, "failed to reset SIGCHLD handler: %s\n", strerror(errno));
 
-    for (log = logs.tqh_first; log != NULL; log = log->list.tqe_next)
+    for (log = logs.tqh_first; log != NULL; log = log->list.tqe_next) {
+        prepareDirListing(log);
         rc |= rotateLogSet(log, force);
+        dropDirListing();
+        clearCreatedFiles();
+    }
 
     if (!debug)
         rc |= writeState(stateFile);
